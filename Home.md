@@ -1,735 +1,797 @@
 # LibClone
 
-This Solidity file implements a minimal proxy library providing various functions for deploying and managing minimal proxy contracts, as well as extensions that handle immutable arguments and ERC1967-style proxy patterns. The library includes optimizations for deploying lightweight proxy bytecode and offers several variants to accommodate different deployment strategies and bytecode needs. It also incorporates error handling mechanisms and checks for deterministic address predictions based on salt values.
+- Minimal proxy library.
+- Minimal proxy:
+  - Although the sw0nt pattern saves 5 gas over the ERC1167 pattern during runtime, it is not supported out-of-the-box on Etherscan. Hence, we choose to use the 0age pattern, which saves 4 gas over the ERC1167 pattern during runtime, and has the smallest bytecode.
+  - Automatically verified on Etherscan.
+- Minimal proxy (PUSH0 variant):
+  - This is a new minimal proxy that uses the PUSH0 opcode introduced during Shanghai.
+  - It is optimized first for minimal runtime gas, then for minimal bytecode.
+  - The PUSH0 clone functions are intentionally postfixed with a jarring "_PUSH0" as many EVM chains may not support the PUSH0 opcode in the early months after Shanghai. Please use with caution.
+  - Automatically verified on Etherscan.
+- Clones with immutable args (CWIA):
+  - The implementation of CWIA here does NOT append the immutable args into the calldata passed into delegatecall.
+  - It is simply an ERC1167 minimal proxy with the immutable arguments appended to the back of the runtime bytecode.
+  - Uses the identity precompile (0x4) to copy args during deployment.
+- Minimal ERC1967 proxy:
+  - A minimal ERC1967 proxy, intended to be upgraded with UUPS.
+  - This is NOT the same as ERC1967Factory's transparent proxy, which includes admin logic.
+  - Automatically verified on Etherscan.
+- Minimal ERC1967 proxy with immutable args:
+  - Uses the identity precompile (0x4) to copy args during deployment.
+  - Automatically verified on Etherscan.
+- ERC1967I proxy:
+  - A variant of the minimal ERC1967 proxy, with a special code path that activates if `calldatasize() == 1`.
+  - This code path skips the delegatecall and directly returns the `implementation` address. 
+  - The returned implementation is guaranteed to be valid if the keccak256 of the proxy's code is equal to `ERC1967I_CODE_HASH`.
+- ERC1967I proxy with immutable args:
+  - A variant of the minimal ERC1967 proxy, with a special code path that activates if `calldatasize() == 1`.
+  - This code path skips the delegatecall and directly returns the implementation address.
+  - Uses the identity precompile (0x4) to copy args during deployment.
+- Minimal ERC1967 beacon proxy:
+  - A minimal beacon proxy, intended to be upgraded with an upgradable beacon.
+  - Automatically verified on Etherscan.
+- Minimal ERC1967 beacon proxy with immutable args:
+  - Uses the identity precompile (0x4) to copy args during deployment.
+  - Automatically verified on Etherscan.
+- ERC1967I beacon proxy:
+  - A variant of the minimal ERC1967 beacon proxy, with a special code path that activates if `calldatasize() == 1`.
+  - This code path skips the delegatecall and directly returns the implementation address. 
+  - The returned implementation is guaranteed to be valid if the keccak256 of the proxy's code is equal to `ERC1967I_CODE_HASH`.
+- ERC1967I beacon proxy with immutable args:
+  - A variant of the minimal ERC1967 beacon proxy, with a special code path that activates if `calldatasize() == 1`.
+  - This code path skips the delegatecall and directly returns the implementation address.
+  - Uses the identity precompile (0x4) to copy args during deployment.
 
-## clone(implementation)
+## Constants
+### CLONE_CODE_HASH
+```solidity
+bytes32 internal constant CLONE_CODE_HASH = 0x48db2cfdb2853fce0b464f1f93a1996469459df3ab6c812106074c4106a1eb1f;
+```
+The keccak256 of deployed code for the clone proxy, with the implementation set to `address(0)`.
+
+### PUSH0_CLONE_CODE_HASH
+```solidity
+bytes32 internal constant PUSH0_CLONE_CODE_HASH = 0x67bc6bde1b84d66e267c718ba44cf3928a615d29885537955cb43d44b3e789dc;
+```
+The keccak256 of deployed code for the PUSH0 proxy, with the implementation set to `address(0)`.
+
+### CWIA_CODE_HASH
+```solidity
+bytes32 internal constant CWIA_CODE_HASH = 0x3cf92464268225a4513da40a34d967354684c32cd0edd67b5f668dfe3550e940;
+```
+The keccak256 of deployed code for the ERC-1167 CWIA proxy, with the implementation set to `address(0)`.
+
+### ERC1967_CODE_HASH
+```solidity
+bytes32 internal constant ERC1967_CODE_HASH = 0xaaa52c8cc8a0e3fd27ce756cc6b4e70c51423e9b597b11f32d3e49f8b1fc890d;
+```
+The keccak256 of the deployed code for the ERC1967 proxy.
+
+### ERC1967I_CODE_HASH
+```solidity
+bytes32 internal constant ERC1967I_CODE_HASH = 0xce700223c0d4cea4583409accfc45adac4a093b3519998a9cbbe1504dadba6f7;
+```
+The keccak256 of the deployed code for the ERC1967I proxy.
+
+### ERC1967_BEACON_PROXY_CODE_HASH
+```solidity
+bytes32 internal constant ERC1967_BEACON_PROXY_CODE_HASH = 0x14044459af17bc4f0f5aa2f658cb692add77d1302c29fe2aebab005eea9d1162;
+```
+The keccak256 of the deployed code for the ERC1967 beacon proxy.
+
+### ERC1967I_BEACON_PROXY_CODE_HASH
+```solidity
+bytes32 internal constant ERC1967I_BEACON_PROXY_CODE_HASH = 0xf8c46d2793d5aa984eb827aeaba4b63aedcab80119212fce827309788735519a;
+```
+The keccak256 of the deployed code for the ERC1967I beacon proxy.
+
+## Custom Errors
+### DeploymentFailed
+```solidity
+error DeploymentFailed();
+```
+Unable to deploy the clone.
+
+### SaltDoesNotStartWith
+```solidity
+error SaltDoesNotStartWith();
+```
+The salt must start with either the zero address or `by`.
+
+### ETHTransferFailed
+```solidity
+error ETHTransferFailed();
+```
+The ETH transfer has failed.
+
+## Minimal Proxy Operations
+### clone(address implementation)
 ```solidity
 function clone(address implementation) internal returns (address instance)
 ```
-Deploys a clone of the implementation.
+Deploys a clone of `implementation`.
 
-## clone(value, implementation)
+### clone(uint256 value, address implementation)
 ```solidity
 function clone(uint256 value, address implementation) internal returns (address instance)
 ```
-Deploys a clone of the implementation and deposits value ETH during deployment.
+Deploys a clone of `implementation`.
+Deposits `value` ETH during deployment.
 
-## cloneDeterministic(implementation, salt)
+### cloneDeterministic(address implementation, bytes32 salt)
 ```solidity
 function cloneDeterministic(address implementation, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic clone of the implementation with salt.
+Deploys a deterministic clone of `implementation` with `salt`.
 
-## cloneDeterministic(value, implementation, salt)
+### cloneDeterministic(uint256 value, address implementation, bytes32 salt)
 ```solidity
 function cloneDeterministic(uint256 value, address implementation, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic clone of the implementation with salt and deposits value ETH during deployment.
+Deploys a deterministic clone of `implementation` with `salt`.
+Deposits `value` ETH during deployment.
 
-## initCode(implementation)
+### initCode(address implementation)
 ```solidity
 function initCode(address implementation) internal pure returns (bytes memory c)
 ```
-Returns the initialization code of the clone of the implementation.
+Returns the initialization code of the clone of `implementation`.
 
-## initCodeHash(implementation)
+### initCodeHash(address implementation)
 ```solidity
 function initCodeHash(address implementation) internal pure returns (bytes32 hash)
 ```
-Returns the initialization code hash of the clone of the implementation.
+Returns the initialization code hash of the clone of `implementation`.
 
-## predictDeterministicAddress(implementation, salt, deployer)
+### predictDeterministicAddress(address implementation, bytes32 salt, address deployer)
 ```solidity
 function predictDeterministicAddress(address implementation, bytes32 salt, address deployer) internal pure returns (address predicted)
 ```
-Returns the address of the clone of the implementation with salt by deployer.
+Returns the address of the clone of `implementation`, with `salt` by `deployer`.  
+Note: The returned result has dirty upper 96 bits. Please clean if used in assembly.
 
-## clone_PUSH0(implementation)
+## Minimal Proxy Operations (PUSH0 Variant)
+### clone_PUSH0(address implementation)
 ```solidity
 function clone_PUSH0(address implementation) internal returns (address instance)
 ```
-Deploys a PUSH0 clone of the implementation.
+Deploys a PUSH0 clone of `implementation`.
 
-## clone_PUSH0(value, implementation)
+### clone_PUSH0(uint256 value, address implementation)
 ```solidity
 function clone_PUSH0(uint256 value, address implementation) internal returns (address instance)
 ```
-Deploys a PUSH0 clone of the implementation and deposits value ETH during deployment.
+Deploys a PUSH0 clone of `implementation`.
+Deposits `value` ETH during deployment.
 
-## cloneDeterministic_PUSH0(implementation, salt)
+### cloneDeterministic_PUSH0(address implementation, bytes32 salt)
 ```solidity
 function cloneDeterministic_PUSH0(address implementation, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic PUSH0 clone of the implementation with salt.
+Deploys a deterministic PUSH0 clone of `implementation` with `salt`.
 
-## cloneDeterministic_PUSH0(value, implementation, salt)
+### cloneDeterministic_PUSH0(uint256 value, address implementation, bytes32 salt)
 ```solidity
 function cloneDeterministic_PUSH0(uint256 value, address implementation, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic PUSH0 clone of the implementation with salt and deposits value ETH during deployment.
+Deploys a deterministic PUSH0 clone of `implementation` with `salt`.
+Deposits `value` ETH during deployment.
 
-## initCode_PUSH0(implementation)
+### initCode_PUSH0(address implementation)
 ```solidity
 function initCode_PUSH0(address implementation) internal pure returns (bytes memory c)
 ```
-Returns the initialization code of the PUSH0 clone of the implementation.
+Returns the initialization code of the PUSH0 clone of `implementation`.
 
-## initCodeHash_PUSH0(implementation)
+### initCodeHash_PUSH0(address implementation)
 ```solidity
 function initCodeHash_PUSH0(address implementation) internal pure returns (bytes32 hash)
 ```
-Returns the initialization code hash of the PUSH0 clone of the implementation.
+Returns the initialization code hash of the PUSH0 clone of `implementation`.
 
-## predictDeterministicAddress_PUSH0(implementation, salt, deployer)
+### predictDeterministicAddress_PUSH0(address implementation, bytes32 salt, address deployer)
 ```solidity
 function predictDeterministicAddress_PUSH0(address implementation, bytes32 salt, address deployer) internal pure returns (address predicted)
 ```
-Returns the address of the PUSH0 clone of the implementation with salt by deployer.
+Returns the address of the PUSH0 clone of `implementation`, with `salt` by `deployer`.  
+Note: The returned result has dirty upper 96 bits. Please clean if used in assembly.
 
-## clone(implementation, args)
+## Clones With Immutable Args Operations
+### clone(address implementation, bytes memory args)
 ```solidity
 function clone(address implementation, bytes memory args) internal returns (address instance)
 ```
-Deploys a clone of the implementation with immutable arguments encoded in args.
+Deploys a clone of `implementation` with immutable arguments encoded in `args`.
 
-## clone(value, implementation, args)
+### clone(uint256 value, address implementation, bytes memory args)
 ```solidity
 function clone(uint256 value, address implementation, bytes memory args) internal returns (address instance)
 ```
-Deploys a clone of the implementation with immutable arguments encoded in args and deposits value ETH during deployment.
+Deploys a clone of `implementation` with immutable arguments encoded in `args`.  
+Deposits `value` ETH during deployment.
 
-## cloneDeterministic(implementation, args, salt)
+### cloneDeterministic(address implementation, bytes memory args, bytes32 salt)
 ```solidity
 function cloneDeterministic(address implementation, bytes memory args, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic clone of the implementation with immutable arguments encoded in args and salt.
+Deploys a deterministic clone of `implementation` with immutable arguments encoded in `args` and `salt`.
 
-## cloneDeterministic(value, implementation, args, salt)
+### cloneDeterministic(uint256 value, address implementation, bytes memory args, bytes32 salt)
 ```solidity
 function cloneDeterministic(uint256 value, address implementation, bytes memory args, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic clone of the implementation with immutable arguments encoded in args and salt, and deposits value ETH during deployment.
+Deploys a deterministic clone of `implementation` with immutable arguments encoded in `args` and `salt`.  
+Deposits `value` ETH during deployment.
 
-## createDeterministicClone(implementation, args, salt)
+### createDeterministicClone(address implementation, bytes memory args, bytes32 salt)
 ```solidity
 function createDeterministicClone(address implementation, bytes memory args, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic clone of the implementation with immutable arguments encoded in args and salt. Does not revert if the clone has already been deployed.
+Deploys a deterministic clone of `implementation` with immutable arguments encoded in `args` and `salt`.  
+This method does not revert if the clone has already been deployed.
 
-## createDeterministicClone(value, implementation, args, salt)
+### createDeterministicClone(uint256 value, address implementation, bytes memory args, bytes32 salt)
 ```solidity
 function createDeterministicClone(uint256 value, address implementation, bytes memory args, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic clone of the implementation with immutable arguments encoded in args and salt. Deposits value ETH during deployment. Does not revert if the clone has already been deployed.
+Deploys a deterministic clone of `implementation` with immutable arguments encoded in `args` and `salt`.  
+This method does not revert if the clone has already been deployed.  
+Deposits `value` ETH during deployment.
 
-## initCode(implementation, args)
+### initCode(address implementation, bytes memory args)
 ```solidity
 function initCode(address implementation, bytes memory args) internal pure returns (bytes memory c)
 ```
-Returns the initialization code of the clone of the implementation using immutable arguments encoded in args.
+Returns the initialization code of the clone of `implementation` using immutable arguments encoded in `args`.
 
-## initCodeHash(implementation, args)
+### initCodeHash(address implementation, bytes memory args)
 ```solidity
 function initCodeHash(address implementation, bytes memory args) internal pure returns (bytes32 hash)
 ```
-Returns the initialization code hash of the clone of the implementation using immutable arguments encoded in args.
+Returns the initialization code hash of the clone of `implementation` using immutable arguments encoded in `args`.
 
-## predictDeterministicAddress(implementation, data, salt, deployer)
+### predictDeterministicAddress(address implementation, bytes memory data, bytes32 salt, address deployer)
 ```solidity
 function predictDeterministicAddress(address implementation, bytes memory data, bytes32 salt, address deployer) internal pure returns (address predicted)
 ```
-Returns the address of the clone of the implementation using immutable arguments encoded in args, with salt by deployer.
+Returns the address of the clone of `implementation` using immutable arguments encoded in `args`, with `salt`, by `deployer`.  
+Note: The returned result has dirty upper 96 bits. Please clean if used in assembly.
 
-## argsOnClone(instance)
+### argsOnClone(address instance)
 ```solidity
 function argsOnClone(address instance) internal view returns (bytes memory args)
 ```
-Equivalent to argsOnClone(instance, 0, 2 ** 256 - 1).
+Equivalent to `argsOnClone(instance, 0, 2 ** 256 - 1)`.
 
-## argsOnClone(instance, start)
+### argsOnClone(address instance, uint256 start)
 ```solidity
 function argsOnClone(address instance, uint256 start) internal view returns (bytes memory args)
 ```
-Returns a sliced portion of immutable arguments on the clone starting from a specific index.
+Equivalent to `argsOnClone(instance, start, 2 ** 256 - 1)`.
 
-## argsOnClone(instance, start, end)
+### argsOnClone(address instance, uint256 start, uint256 end)
 ```solidity
 function argsOnClone(address instance, uint256 start, uint256 end) internal view returns (bytes memory args)
 ```
-Returns a slice of the immutable arguments on the instance from start to end.
+Returns a slice of the immutable arguments on `instance` from `start` to `end`.  
+`start` and `end` will be clamped to the range `[0, args.length]`.  
+The `instance` MUST be deployed via the clone with immutable args functions. Otherwise, the behavior is undefined.  
+Out-of-gas reverts if `instance` does not have any code.
 
-## deployERC1967(implementation)
+## Minimal ERC1967 Proxy Operations
+### deployERC1967(address implementation)
 ```solidity
 function deployERC1967(address implementation) internal returns (address instance)
 ```
-Deploys a minimal ERC1967 proxy with implementation.
+Deploys a minimal ERC1967 proxy with `implementation`.
 
-## deployERC1967(value, implementation)
+### deployERC1967(uint256 value, address implementation)
 ```solidity
 function deployERC1967(uint256 value, address implementation) internal returns (address instance)
 ```
-Deploys a minimal ERC1967 proxy with implementation and deposits value ETH during deployment.
+Deploys a minimal ERC1967 proxy with `implementation`.  
+Deposits `value` ETH during deployment.
 
-## deployDeterministicERC1967(implementation, salt)
+### deployDeterministicERC1967(address implementation, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967(address implementation, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic minimal ERC1967 proxy with implementation and salt.
+Deploys a deterministic minimal ERC1967 proxy with `implementation` and `salt`.
 
-## deployDeterministicERC1967(value, implementation, salt)
+### deployDeterministicERC1967(uint256 value, address implementation, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967(uint256 value, address implementation, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic minimal ERC1967 proxy with implementation and salt. Deposits value ETH during deployment.
+Deploys a deterministic minimal ERC1967 proxy with `implementation` and `salt`.  
+Deposits `value` ETH during deployment.
 
-## createDeterministicERC1967(implementation, salt)
+### createDeterministicERC1967(address implementation, bytes32 salt)
 ```solidity
 function createDeterministicERC1967(address implementation, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic minimal ERC1967 proxy with implementation and salt. Does not revert if the proxy is already deployed.
+Creates a deterministic minimal ERC1967 proxy with `implementation` and `salt`.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## createDeterministicERC1967(value, implementation, salt)
+### createDeterministicERC1967(uint256 value, address implementation, bytes32 salt)
 ```solidity
 function createDeterministicERC1967(uint256 value, address implementation, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic minimal ERC1967 proxy with implementation and salt. Deposits value ETH during deployment. Does not revert if the proxy is already deployed.
+Creates a deterministic minimal ERC1967 proxy with `implementation` and `salt`.  
+Deposits `value` ETH during deployment.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## initCodeERC1967(implementation)
+### initCodeERC1967(address implementation)
 ```solidity
 function initCodeERC1967(address implementation) internal pure returns (bytes memory c)
 ```
-Returns the initialization code of the minimal ERC1967 proxy of implementation.
+Returns the initialization code of the minimal ERC1967 proxy of `implementation`.
 
-## initCodeHashERC1967(implementation)
+### initCodeHashERC1967(address implementation)
 ```solidity
 function initCodeHashERC1967(address implementation) internal pure returns (bytes32 hash)
 ```
-Returns the initialization code hash of the minimal ERC1967 proxy of implementation.
+Returns the initialization code hash of the minimal ERC1967 proxy of `implementation`.
 
-## predictDeterministicAddressERC1967(implementation, salt, deployer)
+### predictDeterministicAddressERC1967(address implementation, bytes32 salt, address deployer)
 ```solidity
 function predictDeterministicAddressERC1967(address implementation, bytes32 salt, address deployer) internal pure returns (address predicted)
 ```
-Returns the address of the ERC1967 proxy of implementation, with salt by deployer.
+Returns the address of the ERC1967 proxy of `implementation`, with `salt` by `deployer`.  
+Note: The returned result has dirty upper 96 bits. Please clean if used in assembly.
 
-## deployERC1967(implementation, args)
+## Minimal ERC1967 Proxy With Immutable Args Operations
+### deployERC1967(address implementation, bytes memory args)
 ```solidity
 function deployERC1967(address implementation, bytes memory args) internal returns (address instance)
 ```
-Deploys a minimal ERC1967 proxy with implementation and args.
+Deploys a minimal ERC1967 proxy with `implementation` and `args`.
 
-## deployERC1967(value, implementation, args)
+### deployERC1967(uint256 value, address implementation, bytes memory args)
 ```solidity
 function deployERC1967(uint256 value, address implementation, bytes memory args) internal returns (address instance)
 ```
-Deploys a minimal ERC1967 proxy with implementation and args. Deposits value ETH during deployment.
+Deploys a minimal ERC1967 proxy with `implementation` and `args`.  
+Deposits `value` ETH during deployment.
 
-## deployDeterministicERC1967(implementation, args, salt)
+### deployDeterministicERC1967(address implementation, bytes memory args, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967(address implementation, bytes memory args, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic minimal ERC1967 proxy with implementation, args, and salt.
+Deploys a deterministic minimal ERC1967 proxy with `implementation`, `args` and `salt`.
 
-## deployDeterministicERC1967(value, implementation, args, salt)
+### deployDeterministicERC1967(uint256 value, address implementation, bytes memory args, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967(uint256 value, address implementation, bytes memory args, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic minimal ERC1967 proxy with implementation, args, and salt. Deposits value ETH during deployment.
+Deploys a deterministic minimal ERC1967 proxy with `implementation`, `args` and `salt`.  
+Deposits `value` ETH during deployment.
 
-## createDeterministicERC1967(implementation, args, salt)
+### createDeterministicERC1967(address implementation, bytes memory args, bytes32 salt)
 ```solidity
 function createDeterministicERC1967(address implementation, bytes memory args, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic minimal ERC1967 proxy with implementation, args, and salt. Does not revert if the proxy is already deployed.
+Creates a deterministic minimal ERC1967 proxy with `implementation`, `args` and `salt`.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## createDeterministicERC1967(value, implementation, args, salt)
+### createDeterministicERC1967(uint256 value, address implementation, bytes memory args, bytes32 salt)
 ```solidity
 function createDeterministicERC1967(uint256 value, address implementation, bytes memory args, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic minimal ERC1967 proxy with implementation, args, and salt. Deposits value ETH during deployment. Does not revert if the proxy is already deployed.
+Creates a deterministic minimal ERC1967 proxy with `implementation`, `args` and `salt`.  
+Deposits `value` ETH during deployment.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## initCodeERC1967(implementation, args)
+### initCodeERC1967(address implementation, bytes memory args)
 ```solidity
 function initCodeERC1967(address implementation, bytes memory args) internal pure returns (bytes memory c)
 ```
-Returns the initialization code of the minimal ERC1967 proxy of implementation and args.
+Returns the initialization code of the minimal ERC1967 proxy of `implementation` and `args`.
 
-## initCodeHashERC1967(implementation, args)
+### initCodeHashERC1967(address implementation, bytes memory args)
 ```solidity
 function initCodeHashERC1967(address implementation, bytes memory args) internal pure returns (bytes32 hash)
 ```
-Returns the initialization code hash of the minimal ERC1967 proxy of implementation and args.
+Returns the initialization code hash of the minimal ERC1967 proxy of `implementation` and `args`.
 
-## predictDeterministicAddressERC1967(implementation, args, salt, deployer)
+### predictDeterministicAddressERC1967(address implementation, bytes memory args, bytes32 salt, address deployer)
 ```solidity
 function predictDeterministicAddressERC1967(address implementation, bytes memory args, bytes32 salt, address deployer) internal pure returns (address predicted)
 ```
-Returns the address of the ERC1967 proxy of implementation, args, with salt by deployer.
+Returns the address of the ERC1967 proxy of `implementation`, `args`, with `salt` by `deployer`.  
+Note: The returned result has dirty upper 96 bits. Please clean if used in assembly.
 
-## argsOnERC1967(instance)
+### argsOnERC1967(address instance)
 ```solidity
 function argsOnERC1967(address instance) internal view returns (bytes memory args)
 ```
-Equivalent to argsOnERC1967(instance, start, 2 ** 256 - 1).
+Equivalent to `argsOnERC1967(instance, 0, 2 ** 256 - 1)`.
 
-## argsOnERC1967(instance, start)
+### argsOnERC1967(address instance, uint256 start)
 ```solidity
 function argsOnERC1967(address instance, uint256 start) internal view returns (bytes memory args)
 ```
-Returns a sliced portion of immutable arguments on the ERC1967 instance starting from a specific index.
+Equivalent to `argsOnERC1967(instance, start, 2 ** 256 - 1)`.
 
-## argsOnERC1967(instance, start, end)
+### argsOnERC1967(address instance, uint256 start, uint256 end)
 ```solidity
 function argsOnERC1967(address instance, uint256 start, uint256 end) internal view returns (bytes memory args)
 ```
-Returns a slice of the immutable arguments on the instance from start to end. The instance must be deployed via the ERC1967 with immutable args functions.
+Returns a slice of the immutable arguments on `instance` from `start` to `end`.  
+`start` and `end` will be clamped to the range `[0, args.length]`.  
+The `instance` MUST be deployed via the ERC1967 with immutable args functions. Otherwise, the behavior is undefined.  
+Out-of-gas reverts if `instance` does not have any code.
 
-## deployERC1967I(implementation)
-```solidity
-function deployERC1967I(address implementation) internal returns (address instance)
-```
-Deploys an ERC1967I proxy with implementation.
-
-## deployERC1967I(value, implementation)
-```solidity
-function deployERC1967I(uint256 value, address implementation) internal returns (address instance)
-```
-Deploys an ERC1967I proxy with implementation and deposits value ETH during deployment.
-
-## deployDeterministicERC1967I(implementation, salt)
-```solidity
-function deployDeterministicERC1967I(address implementation, bytes32 salt) internal returns (address instance)
-```
-Deploys a deterministic ERC1967I proxy with implementation and salt.
-
-## deployDeterministicERC1967I(value, implementation, salt)
-```solidity
-function deployDeterministicERC1967I(uint256 value, address implementation, bytes32 salt) internal returns (address instance)
-```
-Deploys a deterministic ERC1967I proxy with implementation and salt. Deposits value ETH during deployment.
-
-## createDeterministicERC1967I(implementation, salt)
-```solidity
-function createDeterministicERC1967I(address implementation, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
-```
-Creates a deterministic ERC1967I proxy with implementation and salt. Does not revert if the proxy is already deployed.
-
-## createDeterministicERC1967I(value, implementation, salt)
-```solidity
-function createDeterministicERC1967I(uint256 value, address implementation, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
-```
-Creates a deterministic ERC1967I proxy with implementation and salt. Deposits value ETH during deployment. Does not revert if the proxy is already deployed.
-
-## initCodeERC1967I(implementation)
-```solidity
-function initCodeERC1967I(address implementation) internal pure returns (bytes memory c)
-```
-Returns the initialization code of the ERC1967I proxy of implementation.
-
-## initCodeHashERC1967I(implementation)
-```solidity
-function initCodeHashERC1967I(address implementation) internal pure returns (bytes32 hash)
-```
-Returns the initialization code hash of the ERC1967I proxy of implementation.
-
-## predictDeterministicAddressERC1967I(implementation, salt, deployer)
-```solidity
-function predictDeterministicAddressERC1967I(address implementation, bytes32 salt, address deployer) internal pure returns (address predicted)
-```
-Returns the address of the ERC1967I proxy of implementation, with salt by deployer.
-
-## deployERC1967I(implementation, args)
-```solidity
-function deployERC1967I(address implementation, bytes memory args) internal returns (address)
-```
-Deploys an ERC1967I proxy with the implementation and args.
-
-## deployERC1967I(value, implementation, args)
-```solidity
-function deployERC1967I(uint256 value, address implementation, bytes memory args) internal returns (address instance)
-```
-Deploys an ERC1967I proxy with implementation and args. Deposits value ETH during deployment.
-
-## deployDeterministicERC1967I(implementation, args, salt)
-```solidity
-function deployDeterministicERC1967I(address implementation, bytes memory args, bytes32 salt) internal returns (address instance)
-```
-Deploys a deterministic ERC1967I proxy with implementation, args, and salt.
-
-## deployDeterministicERC1967I(value, implementation, args, salt)
-```solidity
-function deployDeterministicERC1967I(uint256 value, address implementation, bytes memory args, bytes32 salt) internal returns (address instance)
-```
-Deploys a deterministic ERC1967I proxy with implementation, args, and salt. Deposits value ETH during deployment.
-
-## createDeterministicERC1967I(implementation, args, salt)
-```solidity
-function createDeterministicERC1967I(address implementation, bytes memory args, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
-```
-Creates a deterministic ERC1967I proxy with implementation, args, and salt. Does not revert if the proxy is already deployed.
-
-## createDeterministicERC1967I(value, implementation, args, salt)
-```solidity
-function createDeterministicERC1967I(uint256 value, address implementation, bytes memory args, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
-```
-Creates a deterministic ERC1967I proxy with implementation, args, and salt. Deposits value ETH during deployment. Does not revert if the proxy is already deployed.
-
-## initCodeERC1967I(implementation, args)
-```solidity
-function initCodeERC1967I(address implementation, bytes memory args) internal pure returns (bytes memory c)
-```
-Returns the initialization code of the ERC1967I proxy of implementation and args.
-
-## initCodeHashERC1967I(implementation, args)
-```solidity
-function initCodeHashERC1967I(address implementation, bytes memory args) internal pure returns (bytes32 hash)
-```
-Returns the initialization code hash of the ERC1967I proxy of implementation and args.
-
-## predictDeterministicAddressERC1967I(implementation, args, salt, deployer)
-```solidity
-function predictDeterministicAddressERC1967I(address implementation, bytes memory args, bytes32 salt, address deployer) internal pure returns (address predicted)
-```
-Returns the address of the ERC1967I proxy of implementation, args, with salt by deployer.
-
-## argsOnERC1967I(instance)
-```solidity
-function argsOnERC1967I(address instance) internal view returns (bytes memory args)
-```
-Equivalent to argsOnERC1967I(instance, start, 2 ** 256 - 1).
-
-## argsOnERC1967I(instance, start)
-```solidity
-function argsOnERC1967I(address instance, uint256 start) internal view returns (bytes memory args)
-```
-Returns a sliced portion of immutable arguments on the ERC1967I instance starting from a specific index.
-
-## argsOnERC1967I(instance, start, end)
-```solidity
-function argsOnERC1967I(address instance, uint256 start, uint256 end) internal view returns (bytes memory args)
-```
-Returns a slice of the immutable arguments on the instance from start to end. The instance must be deployed via the ERC1967 with immutable args functions.
-
-## erc1967Bootstrap()
-```solidity
-function erc1967Bootstrap() internal returns (address)
-```
-Deploys the ERC1967 bootstrap if it has not been deployed.
-
-## erc1967Bootstrap(authorizedUpgrader)
-```solidity
-function erc1967Bootstrap(address authorizedUpgrader) internal returns (address bootstrap)
-```
-Deploys the ERC1967 bootstrap if it has not been deployed.
-
-## bootstrapERC1967(instance, implementation)
-```solidity
-function bootstrapERC1967(address instance, address implementation) internal
-```
-Replaces the implementation at instance.
-
-## bootstrapERC1967AndCall(instance, implementation, data)
-```solidity
-function bootstrapERC1967AndCall(address instance, address implementation, bytes memory data) internal
-```
-Replaces the implementation at instance and then calls it with data.
-
-## predictDeterministicAddressERC1967Bootstrap()
-```solidity
-function predictDeterministicAddressERC1967Bootstrap() internal view returns (address)
-```
-Returns the implementation address of the ERC1967 bootstrap for this contract.
-
-## predictDeterministicAddressERC1967Bootstrap(authorizedUpgrader, deployer)
-```solidity
-function predictDeterministicAddressERC1967Bootstrap(address authorizedUpgrader, address deployer) internal pure returns (address)
-```
-Returns the implementation address of the ERC1967 bootstrap for this contract.
-
-## initCodeERC1967Bootstrap(authorizedUpgrader)
-```solidity
-function initCodeERC1967Bootstrap(address authorizedUpgrader) internal pure returns (bytes memory c)
-```
-Returns the initialization code of the ERC1967 bootstrap.
-
-## initCodeHashERC1967Bootstrap(authorizedUpgrader)
-```solidity
-function initCodeHashERC1967Bootstrap(address authorizedUpgrader) internal pure returns (bytes32)
-```
-Returns the initialization code hash of the ERC1967 bootstrap.
-
-## deployERC1967BeaconProxy(beacon)
+## Minimal ERC1967 Beacon Proxy Operations
+### deployERC1967BeaconProxy(address beacon)
 ```solidity
 function deployERC1967BeaconProxy(address beacon) internal returns (address instance)
 ```
 Deploys a minimal ERC1967 beacon proxy.
 
-## deployERC1967BeaconProxy(value, beacon)
+### deployERC1967BeaconProxy(uint256 value, address beacon)
 ```solidity
 function deployERC1967BeaconProxy(uint256 value, address beacon) internal returns (address instance)
 ```
-Deploys a minimal ERC1967 beacon proxy and deposits value ETH during deployment.
+Deploys a minimal ERC1967 beacon proxy.  
+Deposits `value` ETH during deployment.
 
-## deployDeterministicERC1967BeaconProxy(beacon, salt)
+### deployDeterministicERC1967BeaconProxy(address beacon, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967BeaconProxy(address beacon, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic minimal ERC1967 beacon proxy with salt.
+Deploys a deterministic minimal ERC1967 beacon proxy with `salt`.
 
-## deployDeterministicERC1967BeaconProxy(value, beacon, salt)
+### deployDeterministicERC1967BeaconProxy(uint256 value, address beacon, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967BeaconProxy(uint256 value, address beacon, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic minimal ERC1967 beacon proxy with salt. Deposits value ETH during deployment.
+Deploys a deterministic minimal ERC1967 beacon proxy with `salt`.  
+Deposits `value` ETH during deployment.
 
-## createDeterministicERC1967BeaconProxy(beacon, salt)
+### createDeterministicERC1967BeaconProxy(address beacon, bytes32 salt)
 ```solidity
 function createDeterministicERC1967BeaconProxy(address beacon, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic minimal ERC1967 beacon proxy with salt. Does not revert if the proxy is already deployed.
+Creates a deterministic minimal ERC1967 beacon proxy with `salt`.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## createDeterministicERC1967BeaconProxy(value, beacon, salt)
+### createDeterministicERC1967BeaconProxy(uint256 value, address beacon, bytes32 salt)
 ```solidity
 function createDeterministicERC1967BeaconProxy(uint256 value, address beacon, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic minimal ERC1967 beacon proxy with salt. Deposits value ETH during deployment. Does not revert if the proxy is already deployed.
+Creates a deterministic minimal ERC1967 beacon proxy with `salt`.  
+Deposits `value` ETH during deployment.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## initCodeERC1967BeaconProxy(beacon)
+### initCodeERC1967BeaconProxy(address beacon)
 ```solidity
 function initCodeERC1967BeaconProxy(address beacon) internal pure returns (bytes memory c)
 ```
 Returns the initialization code of the minimal ERC1967 beacon proxy.
 
-## initCodeHashERC1967BeaconProxy(beacon)
+### initCodeHashERC1967BeaconProxy(address beacon)
 ```solidity
 function initCodeHashERC1967BeaconProxy(address beacon) internal pure returns (bytes32 hash)
 ```
 Returns the initialization code hash of the minimal ERC1967 beacon proxy.
 
-## predictDeterministicAddressERC1967BeaconProxy(beacon, salt, deployer)
+### predictDeterministicAddressERC1967BeaconProxy(address beacon, bytes32 salt, address deployer)
 ```solidity
 function predictDeterministicAddressERC1967BeaconProxy(address beacon, bytes32 salt, address deployer) internal pure returns (address predicted)
 ```
-Returns the address of the ERC1967 beacon proxy, with salt by deployer.
+Returns the address of the ERC1967 beacon proxy, with `salt` by `deployer`.  
+Note: The returned result has dirty upper 96 bits. Please clean if used in assembly.
 
-## deployERC1967BeaconProxy(beacon, args)
+## ERC1967 Beacon Proxy With Immutable Args Operations
+### deployERC1967BeaconProxy(address beacon, bytes memory args)
 ```solidity
 function deployERC1967BeaconProxy(address beacon, bytes memory args) internal returns (address instance)
 ```
-Deploys a minimal ERC1967 beacon proxy with args.
+Deploys a minimal ERC1967 beacon proxy with `args`.
 
-## deployERC1967BeaconProxy(value, beacon, args)
+### deployERC1967BeaconProxy(uint256 value, address beacon, bytes memory args)
 ```solidity
 function deployERC1967BeaconProxy(uint256 value, address beacon, bytes memory args) internal returns (address instance)
 ```
-Deploys a minimal ERC1967 beacon proxy with args. Deposits value ETH during deployment.
+Deploys a minimal ERC1967 beacon proxy with `args`.  
+Deposits `value` ETH during deployment.
 
-## deployDeterministicERC1967BeaconProxy(beacon, args, salt)
+### deployDeterministicERC1967BeaconProxy(address beacon, bytes memory args, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967BeaconProxy(address beacon, bytes memory args, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic minimal ERC1967 beacon proxy with args and salt.
+Deploys a deterministic minimal ERC1967 beacon proxy with `args` and `salt`.
 
-## deployDeterministicERC1967BeaconProxy(value, beacon, args, salt)
+### deployDeterministicERC1967BeaconProxy(uint256 value, address beacon, bytes memory args, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967BeaconProxy(uint256 value, address beacon, bytes memory args, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic minimal ERC1967 beacon proxy with args and salt. Deposits value ETH during deployment.
+Deploys a deterministic minimal ERC1967 beacon proxy with `args` and `salt`.  
+Deposits `value` ETH during deployment.
 
-## createDeterministicERC1967BeaconProxy(beacon, args, salt)
+### createDeterministicERC1967BeaconProxy(address beacon, bytes memory args, bytes32 salt)
 ```solidity
 function createDeterministicERC1967BeaconProxy(address beacon, bytes memory args, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic minimal ERC1967 beacon proxy with args and salt. Does not revert if the proxy is already deployed.
+Creates a deterministic minimal ERC1967 beacon proxy with `args` and `salt`.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## createDeterministicERC1967BeaconProxy(value, beacon, args, salt)
+### createDeterministicERC1967BeaconProxy(uint256 value, address beacon, bytes memory args, bytes32 salt)
 ```solidity
 function createDeterministicERC1967BeaconProxy(uint256 value, address beacon, bytes memory args, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic minimal ERC1967 beacon proxy with args and salt. Deposits value ETH during deployment. Does not revert if the proxy is already deployed.
+Creates a deterministic minimal ERC1967 beacon proxy with `args` and `salt`.  
+Deposits `value` ETH during deployment.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## initCodeERC1967BeaconProxy(beacon, args)
+### initCodeERC1967BeaconProxy(address beacon, bytes memory args)
 ```solidity
 function initCodeERC1967BeaconProxy(address beacon, bytes memory args) internal pure returns (bytes memory c)
 ```
-Returns the initialization code of the minimal ERC1967 beacon proxy with args.
+Returns the initialization code of the minimal ERC1967 beacon proxy with `args`.
 
-## initCodeHashERC1967BeaconProxy(beacon, args)
+### initCodeHashERC1967BeaconProxy(address beacon, bytes memory args)
 ```solidity
 function initCodeHashERC1967BeaconProxy(address beacon, bytes memory args) internal pure returns (bytes32 hash)
 ```
-Returns the initialization code hash of the minimal ERC1967 beacon proxy with args.
+Returns the initialization code hash of the minimal ERC1967 beacon proxy with `args`.
 
-## predictDeterministicAddressERC1967BeaconProxy(beacon, args, salt, deployer)
+### predictDeterministicAddressERC1967BeaconProxy(address beacon, bytes memory args, bytes32 salt, address deployer)
 ```solidity
 function predictDeterministicAddressERC1967BeaconProxy(address beacon, bytes memory args, bytes32 salt, address deployer) internal pure returns (address predicted)
 ```
-Returns the address of the ERC1967 beacon proxy with args, with salt by deployer.
+Returns the address of the ERC1967 beacon proxy with `args`, with `salt` by `deployer`.  
+Note: The returned result has dirty upper 96 bits. Please clean if used in assembly.
 
-## argsOnERC1967BeaconProxy(instance)
+### argsOnERC1967BeaconProxy(address instance)
 ```solidity
 function argsOnERC1967BeaconProxy(address instance) internal view returns (bytes memory args)
 ```
-Equivalent to argsOnERC1967BeaconProxy(instance, start, 2 ** 256 - 1).
+Equivalent to `argsOnERC1967BeaconProxy(instance, start, 2 ** 256 - 1)`.
 
-## argsOnERC1967BeaconProxy(instance, start)
+### argsOnERC1967BeaconProxy(address instance, uint256 start)
 ```solidity
 function argsOnERC1967BeaconProxy(address instance, uint256 start) internal view returns (bytes memory args)
 ```
-Returns a sliced portion of immutable arguments on the ERC1967 beacon proxy starting from a specific index.
+Equivalent to `argsOnERC1967BeaconProxy(instance, start, 2 ** 256 - 1)`.
 
-## argsOnERC1967BeaconProxy(instance, start, end)
+### argsOnERC1967BeaconProxy(address instance, uint256 start, uint256 end)
 ```solidity
 function argsOnERC1967BeaconProxy(address instance, uint256 start, uint256 end) internal view returns (bytes memory args)
 ```
-Returns a slice of the immutable arguments on the instance from start to end. The instance must be deployed via the ERC1967 beacon proxy with immutable args functions.
+Returns a slice of the immutable arguments on `instance` from `start` to `end`.  
+`start` and `end` will be clamped to the range `[0, args.length]`.  
+The `instance` MUST be deployed via the ERC1967 beacon proxy with immutable args functions. Otherwise, the behavior is undefined.  
+Out-of-gas reverts if `instance` does not have any code.
 
-## deployERC1967IBeaconProxy(beacon)
+## ERC1967I Proxy Operations
+### deployERC1967I(address implementation)
+```solidity
+function deployERC1967I(address implementation) internal returns (address instance)
+```
+Deploys a ERC1967I proxy with `implementation`.
+
+### deployERC1967I(uint256 value, address implementation)
+```solidity
+function deployERC1967I(uint256 value, address implementation) internal returns (address instance)
+```
+Deploys a ERC1967I proxy with `implementation`.  
+Deposits `value` ETH during deployment.
+
+### deployDeterministicERC1967I(address implementation, bytes32 salt)
+```solidity
+function deployDeterministicERC1967I(address implementation, bytes32 salt) internal returns (address instance)
+```
+Deploys a deterministic ERC1967I proxy with `implementation` and `salt`.
+
+### deployDeterministicERC1967I(uint256 value, address implementation, bytes32 salt)
+```solidity
+function deployDeterministicERC1967I(uint256 value, address implementation, bytes32 salt) internal returns (address instance)
+```
+Deploys a deterministic ERC1967I proxy with `implementation` and `salt`.  
+Deposits `value` ETH during deployment.
+
+### createDeterministicERC1967I(address implementation, bytes32 salt)
+```solidity
+function createDeterministicERC1967I(address implementation, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
+```
+Creates a deterministic ERC1967I proxy with `implementation` and `salt`.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
+
+### createDeterministicERC1967I(uint256 value, address implementation, bytes32 salt)
+```solidity
+function createDeterministicERC1967I(uint256 value, address implementation, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
+```
+Creates a deterministic ERC1967I proxy with `implementation` and `salt`.  
+Deposits `value` ETH during deployment.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
+
+### initCodeERC1967I(address implementation)
+```solidity
+function initCodeERC1967I(address implementation) internal pure returns (bytes memory c)
+```
+Returns the initialization code of the ERC1967I proxy of `implementation`.
+
+### initCodeHashERC1967I(address implementation)
+```solidity
+function initCodeHashERC1967I(address implementation) internal pure returns (bytes32 hash)
+```
+Returns the initialization code hash of the ERC1967I proxy of `implementation`.
+
+### predictDeterministicAddressERC1967I(address implementation, bytes32 salt, address deployer)
+```solidity
+function predictDeterministicAddressERC1967I(address implementation, bytes32 salt, address deployer) internal pure returns (address predicted)
+```
+Returns the address of the ERC1967I proxy of `implementation`, with `salt` by `deployer`.  
+Note: The returned result has dirty upper 96 bits. Please clean if used in assembly.
+
+## ERC1967I Beacon Proxy Operations
+### deployERC1967IBeaconProxy(address beacon)
 ```solidity
 function deployERC1967IBeaconProxy(address beacon) internal returns (address instance)
 ```
-Deploys an ERC1967I beacon proxy.
+Deploys a ERC1967I beacon proxy.
 
-## deployERC1967IBeaconProxy(value, beacon)
+### deployERC1967IBeaconProxy(uint256 value, address beacon)
 ```solidity
 function deployERC1967IBeaconProxy(uint256 value, address beacon) internal returns (address instance)
 ```
-Deploys an ERC1967I beacon proxy and deposits value ETH during deployment.
+Deploys a ERC1967I beacon proxy.  
+Deposits `value` ETH during deployment.
 
-## deployDeterministicERC1967IBeaconProxy(beacon, salt)
+### deployDeterministicERC1967IBeaconProxy(address beacon, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967IBeaconProxy(address beacon, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic ERC1967I beacon proxy with salt.
+Deploys a deterministic ERC1967I beacon proxy with `salt`.
 
-## deployDeterministicERC1967IBeaconProxy(value, beacon, salt)
+### deployDeterministicERC1967IBeaconProxy(uint256 value, address beacon, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967IBeaconProxy(uint256 value, address beacon, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic ERC1967I beacon proxy with salt. Deposits value ETH during deployment.
+Deploys a deterministic ERC1967I beacon proxy with `salt`.  
+Deposits `value` ETH during deployment.
 
-## createDeterministicERC1967IBeaconProxy(beacon, salt)
+### createDeterministicERC1967IBeaconProxy(address beacon, bytes32 salt)
 ```solidity
 function createDeterministicERC1967IBeaconProxy(address beacon, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic ERC1967I beacon proxy with salt. Does not revert if the proxy is already deployed.
+Creates a deterministic ERC1967I beacon proxy with `salt`.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## createDeterministicERC1967IBeaconProxy(value, beacon, salt)
+### createDeterministicERC1967IBeaconProxy(uint256 value, address beacon, bytes32 salt)
 ```solidity
 function createDeterministicERC1967IBeaconProxy(uint256 value, address beacon, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic ERC1967I beacon proxy with salt. Deposits value ETH during deployment. Does not revert if the proxy is already deployed.
+Creates a deterministic ERC1967I beacon proxy with `salt`.  
+Deposits `value` ETH during deployment.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## initCodeERC1967IBeaconProxy(beacon)
+### initCodeERC1967IBeaconProxy(address beacon)
 ```solidity
 function initCodeERC1967IBeaconProxy(address beacon) internal pure returns (bytes memory c)
 ```
 Returns the initialization code of the ERC1967I beacon proxy.
 
-## initCodeHashERC1967IBeaconProxy(beacon)
+### initCodeHashERC1967IBeaconProxy(address beacon)
 ```solidity
 function initCodeHashERC1967IBeaconProxy(address beacon) internal pure returns (bytes32 hash)
 ```
 Returns the initialization code hash of the ERC1967I beacon proxy.
 
-## predictDeterministicAddressERC1967IBeaconProxy(beacon, salt, deployer)
+### predictDeterministicAddressERC1967IBeaconProxy(address beacon, bytes32 salt, address deployer)
 ```solidity
 function predictDeterministicAddressERC1967IBeaconProxy(address beacon, bytes32 salt, address deployer) internal pure returns (address predicted)
 ```
-Returns the address of the ERC1967I beacon proxy, with salt by deployer.
+Returns the address of the ERC1967I beacon proxy, with `salt` by `deployer`.  
+Note: The returned result has dirty upper 96 bits. Please clean if used in assembly.
 
-## deployERC1967IBeaconProxy(beacon, args)
+## ERC1967I Beacon Proxy With Immutable Args Operations
+### deployERC1967IBeaconProxy(address beacon, bytes memory args)
 ```solidity
 function deployERC1967IBeaconProxy(address beacon, bytes memory args) internal returns (address instance)
 ```
-Deploys an ERC1967I beacon proxy with args.
+Deploys a ERC1967I beacon proxy with `args`.
 
-## deployERC1967IBeaconProxy(value, beacon, args)
+### deployERC1967IBeaconProxy(uint256 value, address beacon, bytes memory args)
 ```solidity
 function deployERC1967IBeaconProxy(uint256 value, address beacon, bytes memory args) internal returns (address instance)
 ```
-Deploys an ERC1967I beacon proxy with args. Deposits value ETH during deployment.
+Deploys a ERC1967I beacon proxy with `args`.  
+Deposits `value` ETH during deployment.
 
-## deployDeterministicERC1967IBeaconProxy(beacon, args, salt)
+### deployDeterministicERC1967IBeaconProxy(address beacon, bytes memory args, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967IBeaconProxy(address beacon, bytes memory args, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic ERC1967I beacon proxy with args and salt.
+Deploys a deterministic ERC1967I beacon proxy with `args` and `salt`.
 
-## deployDeterministicERC1967IBeaconProxy(value, beacon, args, salt)
+### deployDeterministicERC1967IBeaconProxy(uint256 value, address beacon, bytes memory args, bytes32 salt)
 ```solidity
 function deployDeterministicERC1967IBeaconProxy(uint256 value, address beacon, bytes memory args, bytes32 salt) internal returns (address instance)
 ```
-Deploys a deterministic ERC1967I beacon proxy with args and salt. Deposits value ETH during deployment.
+Deploys a deterministic ERC1967I beacon proxy with `args` and `salt`.  
+Deposits `value` ETH during deployment.
 
-## createDeterministicERC1967IBeaconProxy(beacon, args, salt)
+### createDeterministicERC1967IBeaconProxy(address beacon, bytes memory args, bytes32 salt)
 ```solidity
 function createDeterministicERC1967IBeaconProxy(address beacon, bytes memory args, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic ERC1967I beacon proxy with args and salt. Does not revert if the proxy is already deployed.
+Creates a deterministic ERC1967I beacon proxy with `args` and `salt`.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## createDeterministicERC1967IBeaconProxy(value, beacon, args, salt)
+### createDeterministicERC1967IBeaconProxy(uint256 value, address beacon, bytes memory args, bytes32 salt)
 ```solidity
 function createDeterministicERC1967IBeaconProxy(uint256 value, address beacon, bytes memory args, bytes32 salt) internal returns (bool alreadyDeployed, address instance)
 ```
-Creates a deterministic ERC1967I beacon proxy with args and salt. Deposits value ETH during deployment. Does not revert if the proxy is already deployed.
+Creates a deterministic ERC1967I beacon proxy with `args` and `salt`.  
+Deposits `value` ETH during deployment.  
+Note: This method is intended for use in ERC4337 factories, which are expected to NOT revert if the proxy is already deployed.
 
-## initCodeERC1967IBeaconProxy(beacon, args)
+### initCodeERC1967IBeaconProxy(address beacon, bytes memory args)
 ```solidity
 function initCodeERC1967IBeaconProxy(address beacon, bytes memory args) internal pure returns (bytes memory c)
 ```
-Returns the initialization code of the ERC1967I beacon proxy with args.
+Returns the initialization code of the ERC1967I beacon proxy with `args`.
 
-## initCodeHashERC1967IBeaconProxy(beacon, args)
+### initCodeHashERC1967IBeaconProxy(address beacon, bytes memory args)
 ```solidity
 function initCodeHashERC1967IBeaconProxy(address beacon, bytes memory args) internal pure returns (bytes32 hash)
 ```
-Returns the initialization code hash of the ERC1967I beacon proxy with args.
+Returns the initialization code hash of the ERC1967I beacon proxy with `args`.
 
-## predictDeterministicAddressERC1967IBeaconProxy(beacon, args, salt, deployer)
+### predictDeterministicAddressERC1967IBeaconProxy(address beacon, bytes memory args, bytes32 salt, address deployer)
 ```solidity
 function predictDeterministicAddressERC1967IBeaconProxy(address beacon, bytes memory args, bytes32 salt, address deployer) internal pure returns (address predicted)
 ```
-Returns the address of the ERC1967I beacon proxy with args, with salt by deployer.
+Returns the address of the ERC1967I beacon proxy with `args`, with `salt` by `deployer`.  
+Note: The returned result has dirty upper 96 bits. Please clean if used in assembly.
 
-## argsOnERC1967IBeaconProxy(instance)
+### argsOnERC1967IBeaconProxy(address instance)
 ```solidity
 function argsOnERC1967IBeaconProxy(address instance) internal view returns (bytes memory args)
 ```
-Equivalent to argsOnERC1967IBeaconProxy(instance, start, 2 ** 256 - 1).
+Equivalent to `argsOnERC1967IBeaconProxy(instance, start, 2 ** 256 - 1)`.
 
-## argsOnERC1967IBeaconProxy(instance, start)
+### argsOnERC1967IBeaconProxy(address instance, uint256 start)
 ```solidity
 function argsOnERC1967IBeaconProxy(address instance, uint256 start) internal view returns (bytes memory args)
 ```
-Returns a sliced portion of immutable arguments on the ERC1967I beacon proxy starting from a specific index.
+Equivalent to `argsOnERC1967IBeaconProxy(instance, start, 2 ** 256 - 1)`.
 
-## argsOnERC1967IBeaconProxy(instance, start, end)
+### argsOnERC1967IBeaconProxy(address instance, uint256 start, uint256 end)
 ```solidity
 function argsOnERC1967IBeaconProxy(address instance, uint256 start, uint256 end) internal view returns (bytes memory args)
 ```
-Returns a slice of the immutable arguments on the instance from start to end. The instance must be deployed via the ERC1967I beacon proxy with immutable args functions.
+Returns a slice of the immutable arguments on `instance` from `start` to `end`.  
+`start` and `end` will be clamped to the range `[0, args.length]`.  
+The `instance` MUST be deployed via the ERC1967I beacon proxy with immutable args functions. Otherwise, the behavior is undefined.  
+Out-of-gas reverts if `instance` does not have any code.
 
-## implementationOf(instance)
+## Other Operations
+### implementationOf(address instance)
 ```solidity
 function implementationOf(address instance) internal view returns (address result)
 ```
-Returns address(0) if the implementation address cannot be determined.
+Returns `address(0)` if the implementation address cannot be determined.
 
-## predictDeterministicAddress(hash, salt, deployer)
+### predictDeterministicAddress(bytes32 hash, bytes32 salt, address deployer)
 ```solidity
 function predictDeterministicAddress(bytes32 hash, bytes32 salt, address deployer) internal pure returns (address predicted)
 ```
-Returns the address when a contract with initialization code hash is deployed with salt by deployer.
+Returns the address when a contract with initialization code hash, `hash`, is deployed with `salt`, by `deployer`.  
+Note: The returned result has dirty upper 96 bits. Please clean if used in assembly.
 
-## checkStartsWith(salt, by)
+### checkStartsWith(bytes32 salt, address by)
 ```solidity
 function checkStartsWith(bytes32 salt, address by) internal pure
 ```
-Requires that salt starts with either the zero address or by.
+Requires that `salt` starts with either the zero address or `by`.
 
-## argLoad(args, offset)
+### argLoad(bytes memory args, uint256 offset)
 ```solidity
 function argLoad(bytes memory args, uint256 offset) internal pure returns (bytes32 result)
 ```
-Returns the bytes32 at offset in args, without any bounds checks.
+Returns the `bytes32` at `offset` in `args`, without any bounds checks.  
+To load an address, you can use `address(bytes20(argLoad(args, offset)))`.
